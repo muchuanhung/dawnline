@@ -41,14 +41,15 @@ gzip -t "$tmp"
 zcat "$tmp" | tail -n 1 | grep -q '^-- Dump completed'
 
 size=$(stat -c %s "$tmp")
-docker run --rm -i amazon/aws-cli s3 cp - "s3://$BUCKET/$key" --region "$REGION" <"$tmp"
+# AWS_USE_DUALSTACK_ENDPOINT: the host may have no public IPv4 (deploy-spot-ipv6.md).
+docker run --rm -i -e AWS_USE_DUALSTACK_ENDPOINT=true amazon/aws-cli s3 cp - "s3://$BUCKET/$key" --region "$REGION" <"$tmp"
 logger -t dawnline-backup "uploaded s3://$BUCKET/$key ($size bytes)"
 
-docker run --rm -i amazon/aws-cli s3 cp - "s3://$DR_BUCKET/$key" --region "$DR_REGION" <"$tmp"
+docker run --rm -i -e AWS_USE_DUALSTACK_ENDPOINT=true amazon/aws-cli s3 cp - "s3://$DR_BUCKET/$key" --region "$DR_REGION" <"$tmp"
 logger -t dawnline-backup "uploaded s3://$DR_BUCKET/$key ($size bytes)"
 
 # Server-side copy of new or changed user files. No --delete: the EC2 role has no DeleteObject on
 # the Osaka bucket, so a file deleted in Tokyo stays in Osaka (see deploy-aws.md section 6).
-docker run --rm amazon/aws-cli s3 sync "s3://$BUCKET/users/" "s3://$DR_BUCKET/users/" \
+docker run --rm -e AWS_USE_DUALSTACK_ENDPOINT=true amazon/aws-cli s3 sync "s3://$BUCKET/users/" "s3://$DR_BUCKET/users/" \
   --source-region "$REGION" --region "$DR_REGION" --only-show-errors
 logger -t dawnline-backup "synced s3://$BUCKET/users/ to s3://$DR_BUCKET/users/"

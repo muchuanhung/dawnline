@@ -124,12 +124,16 @@ class GpxStorage:
 
 
 def build_s3_client(region: str) -> BaseClient:
-    # 指定 regional endpoint 與 SigV4，presigned URL 才不會被 307 轉址導致 CORS 失敗
+    # regional endpoint 與 SigV4，presigned URL 才不會被 307 轉址導致 CORS 失敗；
+    # dual-stack（s3.dualstack.<region>）讓沒有公有 IPv4 的主機也連得到 S3
     return boto3.client(
         "s3",
         region_name=region,
-        endpoint_url=f"https://s3.{region}.amazonaws.com",
-        config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "virtual"},
+            use_dualstack_endpoint=True,
+        ),
     )
 
 

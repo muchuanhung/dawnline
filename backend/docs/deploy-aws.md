@@ -1,6 +1,8 @@
 # 部署到 AWS：單台 EC2（Nginx + Docker：API + MySQL）
 
 > **現況（2026-10-27）**：已上線。API 在 `https://dawnline-api.message-board.bid`，跑在東京區（`ap-northeast-1`）一台 EC2 上，與留言板共用同一台機器與 Nginx。2026-10-17 起經 Vercel rewrite 對外服務（GPX 上傳 PR #56），2026-10-19 起資料庫從 RDS 改成同機的 MySQL 容器，RDS 已刪除。repo 內沒有 IaC，以下是實際設定的紀錄與重建步驟。
+>
+> **進行中**：改成 Spot 執行個體、拿掉公有 IPv4，對外改走 Cloudflare Tunnel，步驟見 [`deploy-spot-ipv6.md`](deploy-spot-ipv6.md)。切換完成前，本文件仍描述現況（Elastic IP、Let's Encrypt）。
 
 ## 架構
 
@@ -56,7 +58,8 @@ Security Group inbound：
 ## 2. MySQL 容器
 
 ```bash
-sudo docker network create dawnline
+# --ipv6：容器才能在沒有公有 IPv4 的主機上對外連線（deploy-spot-ipv6.md 階段 2）
+sudo docker network create --ipv6 --subnet fd00:da:1::/64 dawnline
 
 sudo mkdir -p /opt/velorder/mysql
 sudo tee /opt/velorder/mysql/low-mem.cnf >/dev/null <<'EOF'
@@ -73,6 +76,7 @@ EOF
 #   MYSQL_ROOT_PASSWORD=...  MYSQL_DATABASE=velorder  MYSQL_USER=velorder  MYSQL_PASSWORD=...
 
 sudo docker run -d --name dawnline-mysql --restart unless-stopped \
+  --stop-timeout 60 \
   --network dawnline \
   --env-file /opt/velorder/mysql.env \
   -v dawnline-mysql-data:/var/lib/mysql \
@@ -83,6 +87,7 @@ sudo docker run -d --name dawnline-mysql --restart unless-stopped \
 - 前三行設定與 `backend/docker-compose.yml` 本機開發一致；`time_zone` 為 UTC，與應用端 naive UTC 一致（`app/core/db.py` 連線時也會送 `SET time_zone = '+00:00'`）。
 - 不加 `-p`：3306 只在 `dawnline` network 內可見。
 - 資料在 named volume `dawnline-mysql-data`，重建容器資料仍在。
+- `--stop-timeout 60`：關機時給 MySQL 60 秒正常關閉（Docker 預設 10 秒就強制結束）。Spot 被收回時只有 2 分鐘預告，這段時間要夠 MySQL 寫完。
 
 ## 3. API 容器
 
