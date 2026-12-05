@@ -28,4 +28,10 @@ check "$([[ $db == running* ]] && echo ok)" "dawnline-mysql: $db"
 nginx=$(systemctl is-active nginx 2>/dev/null || true)
 check "$([[ $nginx == active ]] && echo ok)" "nginx: $nginx"
 
+# Cloudflare Tunnel (backend/docs/deploy-spot-ipv6.md): checked once the unit is installed.
+if systemctl cat cloudflared >/dev/null 2>&1; then
+  cf=$(systemctl is-active cloudflared 2>/dev/null || true)
+  check "$([[ $cf == active ]] && echo ok)" "cloudflared: $cf"
+fi
+
 exit $failed

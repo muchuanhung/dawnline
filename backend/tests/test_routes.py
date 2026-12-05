@@ -27,7 +27,7 @@ GPX = b"""<?xml version="1.0" encoding="UTF-8"?>
 @pytest.fixture
 def s3() -> Iterator:
     with mock_aws():
-        # 與正式環境同一個 client 設定（regional endpoint、SigV4）
+        # 與正式環境同一個 client 設定（regional dual-stack endpoint、SigV4）
         client = build_s3_client("ap-northeast-1")
         client.create_bucket(
             Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": "ap-northeast-1"}
@@ -171,7 +171,9 @@ def test_download_url(api, s3):
     res = api.get(f"/api/v1/routes/{route['id']}/gpx")
     assert res.status_code == 200
     url = res.json()["url"]
-    assert url.startswith(f"https://{BUCKET}.s3.ap-northeast-1.amazonaws.com/users/1/routes/")
+    assert url.startswith(
+        f"https://{BUCKET}.s3.dualstack.ap-northeast-1.amazonaws.com/users/1/routes/"
+    )
     assert "X-Amz-Signature" in url
 
 

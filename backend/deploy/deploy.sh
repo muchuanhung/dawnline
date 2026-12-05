@@ -17,6 +17,13 @@ KEEP_IMAGES=3
 
 registry=${IMAGE%%/*}
 repository=${IMAGE%:*}
+# Pull through ECR's dual-stack registry host (<id>.dkr-ecr.<region>.on.aws), which works
+# with or without a public IPv4. The pulled image is re-tagged with the
+# canonical IMAGE name, so `docker inspect` and the workflow's rollback still see
+# <id>.dkr.ecr.<region>.amazonaws.com/... See backend/docs/deploy-spot-ipv6.md.
+pull_registry=${registry/.dkr.ecr./.dkr-ecr.}
+pull_registry=${pull_registry%.amazonaws.com}.on.aws
+pull_image=$pull_registry/${IMAGE#*/}
 
 log() { echo "[deploy $(date -u +%H:%M:%S)] $*"; }
 
@@ -48,12 +55,14 @@ wait_healthy() {
 
 # The host has no aws CLI; use the official image like the backup cron does.
 # It reaches the instance role through IMDS (hop limit 2).
-log "login $registry"
-docker run --rm amazon/aws-cli ecr get-login-password --region "$REGION" \
-  | docker login --username AWS --password-stdin "$registry" >/dev/null
+log "login $pull_registry"
+docker run --rm -e AWS_USE_DUALSTACK_ENDPOINT=true amazon/aws-cli ecr get-login-password --region "$REGION" \
+  | docker login --username AWS --password-stdin "$pull_registry" >/dev/null
 
-log "pull $IMAGE"
-docker pull -q "$IMAGE"
+log "pull $pull_image"
+docker pull -q "$pull_image"
+docker tag "$pull_image" "$IMAGE"
+docker rmi "$pull_image" >/dev/null  # only drops the extra tag; layers stay under $IMAGE
 
 previous=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)
 log "previous image: ${previous:-none}"

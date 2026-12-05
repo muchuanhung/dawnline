@@ -1,0 +1,16 @@
+# Installed as /etc/systemd/system/dawnline-ipv4-egress.service.
+# See backend/docs/deploy-spot-ipv6.md and backend/deploy/ipv4-egress.sh.
+[Unit]
+Description=Reject outbound internet IPv4 (host has no public IPv4)
+After=docker.service
+# Docker rebuilds its iptables chains when it restarts; re-apply after it.
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/dawnline-ipv4-egress apply
+ExecStop=/usr/local/sbin/dawnline-ipv4-egress remove
+
+[Install]
+WantedBy=multi-user.target docker.service
