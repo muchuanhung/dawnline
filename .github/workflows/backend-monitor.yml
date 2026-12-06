@@ -54,7 +54,7 @@ jobs:
           end=$(echo | openssl s_client -connect "$API_HOST:443" -servername "$API_HOST" 2>/dev/null | openssl x509 -noout -enddate | cut -d= -f2)
           days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
           echo "憑證到期：$end（剩 $days 天）"
-          [ "$days" -ge "$CERT_MIN_DAYS" ] || { echo "::error::憑證剩 $days 天，cron.weekly 續期可能失效"; exit 1; }
+          [ "$days" -ge "$CERT_MIN_DAYS" ] || { echo "::error::Cloudflare 邊緣憑證剩 $days 天，查 Cloudflare → SSL/TLS → Edge Certificates"; exit 1; }
 
   host:
     name: 主機資源、容器與備份

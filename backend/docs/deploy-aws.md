@@ -2,7 +2,7 @@
 
 > **現況（2026-10-27）**：已上線。API 在 `https://dawnline-api.message-board.bid`，跑在東京區（`ap-northeast-1`）一台 EC2 上，與留言板共用同一台機器與 Nginx。2026-10-17 起經 Vercel rewrite 對外服務（GPX 上傳 PR #56），2026-10-19 起資料庫從 RDS 改成同機的 MySQL 容器，RDS 已刪除。repo 內沒有 IaC，以下是實際設定的紀錄與重建步驟。
 >
-> **進行中**：改成 Spot 執行個體、拿掉公有 IPv4，對外改走 Cloudflare Tunnel，步驟見 [`deploy-spot-ipv6.md`](deploy-spot-ipv6.md)。切換完成前，本文件仍描述現況（Elastic IP、Let's Encrypt）。
+> **2026-12-06 起**：主機換成 Spot 執行個體 `dawnline-spot`，沒有公有 IPv4，對外改走 Cloudflare Tunnel，主機對外連線走 IPv6。切換步驟與實際紀錄在 [`deploy-spot-ipv6.md`](deploy-spot-ipv6.md)。本文件的架構、第 1、9、10、11、12 節已更新；第 4 節（Let's Encrypt）只在退回 Elastic IP 架構時用得到。
 
 ## 架構
 
@@ -10,18 +10,19 @@
 瀏覽器 ──HTTPS──> Vercel（Next.js，dawnline-tw.vercel.app）
                     │  next.config.js rewrites：/api/v1/* → BACKEND_API_URL
                     │  （rc_session 因此是 Vercel 網域上的同站 cookie）
-                    ▼ HTTPS
-   EC2（Ubuntu，ap-northeast-1，Elastic IP）
-   ├─ Nginx :80  → 只處理 Let's Encrypt 驗證，其餘 301 轉 443
-   ├─ Nginx :443 → dawnline-api.message-board.bid ──> 127.0.0.1:8001
-   │                 └─ velorder-api 容器（uvicorn :8000，--proxy-headers）
-   │                       │ docker network "dawnline"
-   │                       ▼
-   │                 dawnline-mysql 容器（MySQL 8.4，不對外開 port）
-   └─ Nginx :443 → message-board.bid ──> 127.0.0.1:8000（留言板，不屬於本 repo）
+                    ▼ HTTPS（dawnline-api.message-board.bid，Cloudflare 終止 TLS）
+               Cloudflare ──Tunnel（主機主動連出，IPv6）──┐
+                                                          ▼
+   EC2 Spot（Ubuntu，ap-northeast-1，沒有公有 IPv4，Security Group 沒有 inbound）
+   ├─ cloudflared ──> Nginx 127.0.0.1:8080 ──> 127.0.0.1:8001
+   │                    └─ velorder-api 容器（uvicorn :8000，--proxy-headers）
+   │                          │ docker network "dawnline"（IPv6 開啟）
+   │                          ▼
+   │                    dawnline-mysql 容器（MySQL 8.4，不對外開 port）
+   └─ dawnline-ipv4-egress：對外 IPv4 立即 REJECT，程式改走 IPv6
 
-瀏覽器 ──HTTPS（presigned POST / GET）──> S3 dawnline-gpx（私有）
-EC2 instance role ──> S3（GPX 讀寫刪、每日 DB 備份）、ECR（拉映像）
+瀏覽器 ──HTTPS（presigned POST / GET，s3.dualstack 網域）──> S3 dawnline-gpx（私有）
+EC2 instance role ──IPv6 dual-stack──> S3（GPX 讀寫刪、每日 DB 備份）、ECR（拉映像）、SSM
                   └──> S3 dawnline-gpx-osaka（ap-northeast-3，每日異地備份：DB 備份＋users/）
 
 GitHub Actions ──OIDC──> IAM role dawnline-gha-deploy
@@ -30,8 +31,8 @@ GitHub Actions ──OIDC──> IAM role dawnline-gha-deploy
    └─ 每 15 分鐘監控：/health、憑證、主機資源、備份新鮮度 → ALERT_WEBHOOK_URL
 ```
 
-- **不用 ALB**：成本考量。TLS 由 Nginx 終止，憑證用 Let's Encrypt（免費、自動續期）。
-- 8000、8001、3306 都不對外；對外只有 80、443（與 SSH）。
+- **不用 ALB**：成本考量。TLS 由 Cloudflare 終止（免費），Tunnel 讓主機不必開任何 inbound port。
+- 8000、8001、3306 都不對外；主機沒有公有 IPv4，也沒有 inbound 規則，維護一律用 SSM Session Manager。
 - Nginx 設定檔在 repo 的 [`backend/deploy/nginx.conf`](../deploy/nginx.conf)，主機上的位置是 `/etc/nginx/conf.d/dawnline-api.conf`。兩邊不一致時以主機為準，再把 repo 補回來。
 
 ## 1. EC2 與 Security Group
@@ -39,21 +40,15 @@ GitHub Actions ──OIDC──> IAM role dawnline-gha-deploy
 | 項目 | 設定 |
 | --- | --- |
 | 區域 | `ap-northeast-1`（東京） |
-| OS | Ubuntu（SSH 帳號 `ubuntu`） |
-| 規格 | 1 GB 記憶體級距，另加 1 GB swap（Nginx、留言板、API、MySQL 同機） |
-| IP | Elastic IP；DNS `dawnline-api.message-board.bid` 的 A 記錄指向它 |
+| OS | Ubuntu（帳號 `ubuntu`；Session Manager 登入後 `sudo su - ubuntu`） |
+| 規格 | t3.micro（1 GB）＋1 GB swap，**Spot**：Request type Persistent、中斷時 Stop |
+| IP | 沒有公有 IPv4；subnet 有 IPv6 /64，主機自動取得 IPv6。DNS `dawnline-api.message-board.bid` 是 Cloudflare 上指向 Tunnel 的 CNAME |
 | IAM role | `dawnline-ec2-role`：`AmazonSSMManagedInstanceCore` + `AmazonEC2ContainerRegistryReadOnly` + inline policy `dawnline-gpx-s3`、`dawnline-osaka-backup`（見第 5 節） |
 | Metadata | hop limit **2**（容器內才拿得到 role 憑證） |
 
-Security Group inbound：
+Security Group `dawnline-tunnel`：**沒有任何 inbound 規則**；outbound `0.0.0.0/0` 與 `::/0` 全開。外部流量經 Cloudflare Tunnel 進來，管理經 SSM，兩者都是主機主動連出。
 
-| Port | 來源 | 用途 |
-| --- | --- | --- |
-| TCP 80 | `0.0.0.0/0` | Let's Encrypt HTTP-01 驗證、301 轉 443 |
-| TCP 443 | `0.0.0.0/0` | HTTPS（API 與留言板） |
-| TCP 22 | 自己的 IP/32 | SSH（可改用 SSM Session Manager 後關掉） |
-
-**8000、8001、3306 不要加進 Security Group。** 80 必須對外開，否則憑證無法續期。
+**8000、8001、3306 不要加進 Security Group。** 退回 Elastic IP 架構時才需要重新開 80、443，步驟見第 4 節「12/6 之後退回 Elastic IP」。
 
 ## 2. MySQL 容器
 
@@ -132,7 +127,7 @@ curl -s http://127.0.0.1:8001/health   # {"status":"ok","database":"ok"}
 - 新映像不健康時 deploy.sh 會自動換回舊映像，但新映像已跑過的 migration 不會退回，所以 migration 要維持「只加不刪」，舊程式碼才能在新 schema 上跑。
 - 部署後對外 `/health` 連續 5 次（約 30 秒）失敗時，workflow 會再跑一次 deploy.sh 換回部署前的映像（deploy.sh 印出的 `previous image`，只接受 `dawnline-api:<40 碼 SHA>`），再檢查對外 `/health`，然後仍把這次部署標紅並推 Discord。只回滾一次。回滾結果有四種：
   - `rolled-back`：回滾後恢復，問題在新映像。
-  - `rolled-back-still-failing`：回滾後仍失敗，問題多半在 Nginx、憑證、DNS 或網路，換映像沒有用，要看主機。
+  - `rolled-back-still-failing`：回滾後仍失敗，問題多半在 Cloudflare Tunnel、Nginx、DNS 或網路，換映像沒有用，要看主機（`systemctl status cloudflared nginx`）。
   - `rollback-deploy-failed`：舊映像也起不來，要人工處理。
   - 未觸發：沒有可回滾的上一版（第一次部署、上一版是舊的本機映像，或重新部署同一版）。
   `/health` 在資料庫連不上時回 503，主機內的健康檢查本來就會抓到並自動回滾；這一步補的是「主機內正常、經 Nginx 對外不正常」的情況。
@@ -140,9 +135,13 @@ curl -s http://127.0.0.1:8001/health   # {"status":"ok","database":"ok"}
 
 ## 4. Nginx 與 HTTPS（Let's Encrypt）
 
+> 2026-12-06 起 TLS 由 Cloudflare 終止，Nginx 只聽 `127.0.0.1:8080`，這一節只在退回 Elastic IP 架構時用得到。主機沒有直接安裝 certbot，下面的指令都是用 `certbot/certbot` 容器執行。
+>
+> repo 的 `nginx.conf` 從 #110 起沒有 80／443 server block；主機照 `deploy-spot-ipv6.md` 3-5 套用後，`/etc/cron.weekly/dawnline-certbot` 也會刪除。退回時用 `git show c01c587:backend/deploy/nginx.conf` 取回含 80／443 的版本（#109 合併時的狀態，同時有 Tunnel 入口），步驟見本節最後的「12/6 之後退回 Elastic IP」。
+
 ### 第一次申請憑證
 
-憑證還不存在時，`nginx -t` 會因為找不到 `fullchain.pem` 失敗，所以先只放 80 的 server 區塊（[`nginx.conf`](../deploy/nginx.conf) 的第一段），申請完再放完整檔案：
+憑證還不存在時，`nginx -t` 會因為找不到 `fullchain.pem` 失敗，所以先只放 80 的 server 區塊（`c01c587` 版 `nginx.conf` 的 port 80 那段），申請完再放完整檔案：
 
 ```bash
 sudo mkdir -p /var/www/certbot
@@ -154,7 +153,7 @@ sudo docker run --rm \
   -d dawnline-api.message-board.bid \
   --email <聯絡信箱> --agree-tos --no-eff-email -n
 
-sudo cp ~/dawnline/backend/deploy/nginx.conf /etc/nginx/conf.d/dawnline-api.conf
+cd ~/dawnline && git show c01c587:backend/deploy/nginx.conf | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
@@ -185,6 +184,36 @@ cd ~/dawnline && git ls-files | grep -iE 'privkey|\.pem$' ; echo "exit=$?"
 ```
 
 2026-11-07 檢查結果：`privkey1.pem` 是 `-rw------- root root`；`archive`、`live` 都是 `700 root`；repo 內沒有私鑰或 `.pem` 檔（`exit=1`）。
+
+### 12/6 之後退回 Elastic IP
+
+舊主機已終止、原本的 Elastic IP 已釋放，退回要重新建立這些資源。照順序做：
+
+1. EC2 → Elastic IPs → Allocate，Associate 到 `dawnline-spot`。
+2. Security Group `dawnline-tunnel` 加 inbound：TCP 80、443，來源 `0.0.0.0/0`。
+3. Cloudflare DNS：刪掉 `dawnline-api` 指向 Tunnel 的 CNAME，建一筆 A 記錄指向新的 Elastic IP，設成 **DNS only**（灰雲）。等 `dig +short dawnline-api.message-board.bid` 回新 IP。
+4. 只放 port 80 的 server 區塊，續期（或申請）憑證：
+
+   ```bash
+   cd ~/dawnline
+   sudo cp /etc/nginx/conf.d/dawnline-api.conf ~/dawnline-api.conf.tunnel
+   { git show HEAD:backend/deploy/nginx.conf; git show c01c587:backend/deploy/nginx.conf \
+       | awk '/^# Port 80/{f=1} f{print} f&&/^}/{exit}'; } | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo mkdir -p /var/www/certbot
+   sudo docker run --rm -v /etc/letsencrypt:/etc/letsencrypt -v /var/www/certbot:/var/www/certbot \
+     certbot/certbot renew --webroot -w /var/www/certbot --force-renewal
+   ```
+
+   `/etc/letsencrypt` 是從 AMI 帶過來的，憑證可能已經過期；`nginx -t` 不檢查有效期，所以一定要先續期。整台重建、沒有舊憑證時，把 `renew … --force-renewal` 換成上面「第一次申請憑證」的 `certonly` 指令。
+5. 放完整設定，並照「自動續期」重建 cron：
+
+   ```bash
+   git show c01c587:backend/deploy/nginx.conf | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
+   sudo nginx -t && sudo systemctl reload nginx
+   curl -si https://dawnline-api.message-board.bid/health | head -1   # 從自己的電腦跑，要 HTTP/2 200
+   ```
+6. 確認直連正常後，`sudo systemctl disable --now cloudflared`，主機的 `dawnline-ipv4-egress` 也要停掉（`sudo systemctl disable --now dawnline-ipv4-egress`），讓主機恢復用 IPv4 對外。
 
 ### 為什麼 HTTPS 是必要條件
 
@@ -331,7 +360,7 @@ GPX 放在匯入者的 `users/{id}/routes/` 底下，所以 §5 的 instance rol
 
 1. 從 Firebase Console → Storage → `gpx/routes/` 下載全部 GPX，放到本機資料夾（例如 `public-gpx/`），檔名不要改。
 2. 用要掛名的帳號在網站登入一次（`users` 才有這筆），到 Firebase Console → Authentication 抄下 UID。
-3. EC2 Instance Connect 不能上傳檔案，先借 S3 中轉：AWS Console → S3 → `dawnline-gpx` → 上傳到 `users/import/public-gpx/`
+3. Session Manager 不能上傳檔案，先借 S3 中轉：AWS Console → S3 → `dawnline-gpx` → 上傳到 `users/import/public-gpx/`
    （GPX 直接放在這層，不要多一層資料夾；instance role 只能讀 `users/*`）。
 4. 在 EC2 拉下來、放進 API 容器、匯入（先 `--dry-run` 看結果）：
 
@@ -399,7 +428,7 @@ Workflow：[`.github/workflows/backend-monitor.yml`](../../.github/workflows/bac
 | 檢查 | 失敗條件 |
 | --- | --- |
 | 對外 `/health` | 重試 3 次仍非 200 或 `database` 不是 ok |
-| TLS 憑證 | 剩不到 14 天（代表 cron.weekly 續期壞了） |
+| TLS 憑證 | 剩不到 14 天。量到的是 Cloudflare 的邊緣憑證，由 Cloudflare 自動續期；真的告警時查 Cloudflare → SSL/TLS → Edge Certificates |
 | 主機（SSM 執行 [`host-check.sh`](../deploy/host-check.sh)） | 根目錄磁碟 ≥ 85%、可用記憶體＋swap < 100 MB、`velorder-api` 不是 healthy、`dawnline-mysql` 沒在跑、nginx 不是 active |
 | 備份新鮮度 | 東京 `dawnline-gpx` 或大阪 `dawnline-gpx-osaka` 的 `backups/` 最新物件超過 26 小時或 ≤ 1 KB |
 | 還原測試（每週一） | 大阪的最新備份還原失敗，或 `users` 是空的 |
@@ -407,7 +436,7 @@ Workflow：[`.github/workflows/backend-monitor.yml`](../../.github/workflows/bac
 告警只在狀態改變時送出（正常→異常、異常→恢復），送到 `ALERT_WEBHOOK_URL`，格式與前端 `lib/observability/report.ts` 相同（`{ text }`）。手動檢查：Actions → Backend monitor → Run workflow。
 
 - repo 超過 60 天沒有任何 commit，GitHub 會自動停用排程 workflow，要到 Actions 頁面重新啟用。
-- 選配（免費）：EC2 → 這台 → Actions → Monitor and troubleshoot → Manage CloudWatch alarms，對 `StatusCheckFailed_System` 建 Recover 動作，硬體故障時 AWS 會自動搬到新主機（Elastic IP 不變）。
+- 選配（免費）：EC2 → 這台 → Actions → Monitor and troubleshoot → Manage CloudWatch alarms，對 `StatusCheckFailed_System` 建 Recover 動作，硬體故障時 AWS 會自動搬到新主機。Spot 執行個體能不能選 Recover 沒有確認過，建立 alarm 時選項是灰的就代表不支援；Spot 被收回後的自動開機不靠這個。
 
 ## 10. 驗證
 
@@ -416,10 +445,9 @@ Workflow：[`.github/workflows/backend-monitor.yml`](../../.github/workflows/bac
 ```bash
 curl -si https://dawnline-api.message-board.bid/health | head -12                            # HTTP/2 200，帶 strict-transport-security
 curl -s https://dawnline-api.message-board.bid/health                                        # {"status":"ok","database":"ok"}
-curl -sI http://dawnline-api.message-board.bid/health | head -1                              # 301
 curl -s -o /dev/null -w '%{http_code}\n' https://dawnline-api.message-board.bid/api/v1/me    # 401（沒登入）
 echo | openssl s_client -connect dawnline-api.message-board.bid:443 \
-  -servername dawnline-api.message-board.bid 2>/dev/null | openssl x509 -noout -issuer -enddate   # Let's Encrypt、到期日
+  -servername dawnline-api.message-board.bid 2>/dev/null | openssl x509 -noout -issuer -enddate   # Cloudflare 簽發的 CA、到期日
 ```
 
 EC2 上：
@@ -434,22 +462,24 @@ free -m
 
 ## 11. 費用告警（AWS Budgets）
 
-Billing and Cost Management → Budgets：`dawnline-monthly`，Monthly cost budget，US$1.00，實際花費達 85%、100% 與預測超過 100% 時寄信（前兩個 budget 免費）。大阪 bucket 的儲存與每日跨區複製量都很小，預估每月不到 NT$1。
+Billing and Cost Management → Budgets：`dawnline-monthly`，Monthly cost budget，US$8（12/6 換成 Spot 後的實際月費約 US$6–7，從原本的 US$1 調高），實際花費達 85%、100% 與預測超過 100% 時寄信（前兩個 budget 免費）。大阪 bucket 的儲存與每日跨區複製量都很小，預估每月不到 NT$1。
 
 ## 12. 限流（Nginx `limit_req`）
 
-設定在 [`nginx.conf`](../deploy/nginx.conf) 開頭與 443 的 `server` 區塊。只用 Nginx，不改 FastAPI。
+設定在 [`nginx.conf`](../deploy/nginx.conf) 開頭與 `127.0.0.1:8080` 的 `server` 區塊。只用 Nginx，不改 FastAPI。
 
 | zone | 套用路徑 | 每個使用者 | 用途 |
 |---|---|---|---|
 | `dawnline_auth` | `/api/v1/auth/session`（登入、登出） | 每分鐘 10 次，可瞬間多 10 次 | 擋大量換 session |
 | `dawnline_upload` | `/api/v1/{routes,me/avatar,admin/public-routes}/uploads` | 每分鐘 30 次，可瞬間多 20 次 | 擋大量發 S3 presigned 上傳 |
 | `dawnline_api` | 其他所有路徑 | 每秒 10 次，可瞬間多 50 次 | 一般防護 |
-| `dawnline_peer` | 全部 | 每個連線來源 IP 每秒 50 次，可瞬間多 100 次 | 直接打 EC2、偽造 `X-Forwarded-For` 時的上限 |
+| `dawnline_cf_peer` | 全部 | 每個連到 Cloudflare 的 IP（`CF-Connecting-IP`）每秒 50 次，可瞬間多 100 次 | 偽造 `X-Forwarded-For` 時的上限 |
 
 超過回 `429`，`error.log` 記一筆 `limiting requests`。
 
-**為什麼不能直接用來源 IP**：瀏覽器經 Vercel 的 `/api/v1/*` rewrite 進來，Nginx 看到的 `$remote_addr` 是 Vercel 的出口 IP，很多使用者共用。所以使用者的 key 取 `X-Forwarded-For` 的第一個 IP（Vercel 帶過來的真實用戶端），沒有這個標頭才用 `$remote_addr`。直接打 EC2 的人可以偽造這個標頭繞過個人上限，所以再用 `dawnline_peer` 依連線 IP 設一個總上限。
+**為什麼不能直接用來源 IP**：所有請求都由主機上的 cloudflared 轉進來，Nginx 看到的 `$remote_addr` 一律是 `127.0.0.1`。使用者的 key 取 `X-Forwarded-For` 的第一個 IP，沒有這個標頭才用 `$remote_addr`。這個標頭可以偽造，所以再用 `dawnline_cf_peer` 依 `CF-Connecting-IP` 設一個總上限；Cloudflare 會覆寫這個標頭，Nginx 又只聽本機，所以它偽造不了。
+
+**12/6 的檢查結果**：Tunnel 前後的 access log，`client=` 都是 Vercel 伺服器的 IP（`43.207.130.233`、`13.230.22.143`），`xff=` 沒有使用者 IP。Vercel rewrite 沒有把使用者 IP 帶到後端，所以三個依使用者計算的 zone 目前把所有人算成同一個來源。正式開啟前要先讓 Vercel 端轉發使用者 IP。
 
 ### 第一次套用：先 dry-run
 
@@ -487,8 +517,9 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ## 常見問題
 
-- **certbot 失敗，提到 unauthorized 或 connection**：DNS 沒指到 Elastic IP，或 Security Group 沒對外開 80。
-- **`nginx -t` 說找不到 fullchain.pem**：憑證還沒申請成功就放了 443 的區塊，照第 4 節先只放 80。
+- **（退回 Elastic IP 架構時）certbot 失敗，提到 unauthorized 或 connection**：DNS 沒指到 Elastic IP，或 Security Group 沒對外開 80。
+- **（退回 Elastic IP 架構時）`nginx -t` 說找不到 fullchain.pem**：憑證還沒申請成功就放了 443 的區塊，照第 4 節先只放 80。
+- **`/health` 回 502 或 Cloudflare 錯誤頁 1033**：1033 代表 Tunnel 沒連上，看 `systemctl status cloudflared`；502 代表 Nginx 到不了 API，往下一條查。
 - **502 Bad Gateway**：`velorder-api` 沒起來，`curl http://127.0.0.1:8001/health` 與 `sudo docker logs --tail 50 velorder-api`。
 - **登入後立刻被登出**：`SESSION_COOKIE_SECURE=true` 但請求不是 HTTPS，或 `BACKEND_API_URL` 寫成 `http://`。
 - **上傳時 CORS 錯誤**：S3 CORS 的 `AllowedOrigins` 沒有目前的網址。
