@@ -17,10 +17,8 @@ KEEP_IMAGES=3
 
 registry=${IMAGE%%/*}
 repository=${IMAGE%:*}
-# Pull through ECR's dual-stack registry host (<id>.dkr-ecr.<region>.on.aws), which works
-# with or without a public IPv4. The pulled image is re-tagged with the
-# canonical IMAGE name, so `docker inspect` and the workflow's rollback still see
-# <id>.dkr.ecr.<region>.amazonaws.com/... See backend/docs/deploy-spot-ipv6.md.
+# Pull via ECR's dual-stack host (works without a public IPv4), then tag back to IMAGE:
+# backend-deploy.yml parses the canonical name from "previous image".
 pull_registry=${registry/.dkr.ecr./.dkr-ecr.}
 pull_registry=${pull_registry%.amazonaws.com}.on.aws
 pull_image=$pull_registry/${IMAGE#*/}

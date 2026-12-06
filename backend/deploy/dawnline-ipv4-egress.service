@@ -1,5 +1,4 @@
 # Installed as /etc/systemd/system/dawnline-ipv4-egress.service.
-# See backend/docs/deploy-spot-ipv6.md and backend/deploy/ipv4-egress.sh.
 [Unit]
 Description=Reject outbound internet IPv4 (host has no public IPv4)
 After=docker.service

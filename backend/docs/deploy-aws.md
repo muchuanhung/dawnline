@@ -429,7 +429,7 @@ Workflow：[`.github/workflows/backend-monitor.yml`](../../.github/workflows/bac
 | --- | --- |
 | 對外 `/health` | 重試 3 次仍非 200 或 `database` 不是 ok |
 | TLS 憑證 | 剩不到 14 天。量到的是 Cloudflare 的邊緣憑證，由 Cloudflare 自動續期；真的告警時查 Cloudflare → SSL/TLS → Edge Certificates |
-| 主機（SSM 執行 [`host-check.sh`](../deploy/host-check.sh)） | 根目錄磁碟 ≥ 85%、可用記憶體＋swap < 100 MB、`velorder-api` 不是 healthy、`dawnline-mysql` 沒在跑、nginx 不是 active |
+| 主機（SSM 執行 [`host-check.sh`](../deploy/host-check.sh)） | 根目錄磁碟 ≥ 85%、可用記憶體＋swap < 100 MB、`velorder-api` 不是 healthy、`dawnline-mysql` 沒在跑、nginx 或 cloudflared 不是 active |
 | 備份新鮮度 | 東京 `dawnline-gpx` 或大阪 `dawnline-gpx-osaka` 的 `backups/` 最新物件超過 26 小時或 ≤ 1 KB |
 | 還原測試（每週一） | 大阪的最新備份還原失敗，或 `users` 是空的 |
 
