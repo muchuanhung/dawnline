@@ -1,6 +1,8 @@
 # 改用 Spot＋拿掉公有 IPv4（Cloudflare Tunnel）
 
 > 2026-12-05 起草。目標：EC2 月費從約 NT$530 降到約 NT$200，服務照常常駐，接受 Spot 偶爾中斷幾分鐘。
+>
+> **進度（2026-12-06）**：階段 0–3-4 已完成。新主機 `dawnline-spot`（`i-012f9b0cb59501a2e`，Spot、沒有公有 IPv4）在 12/6 01:30 前後接手；舊主機 `taipei-day-trip`（`i-01fc24214a752b012`）已終止，Elastic IP 已釋放，Budgets 已改成 US$8。3-5 剩主機套用新版 `nginx.conf`、刪 certbot cron，以及 2027-01-06 刪除 AMI。實際執行時遇到的狀況整理在文末「實際執行紀錄」一節。
 > 架構與理由見 [D2 雲端系統架構](../../docs/cloud-architecture.md)，原本的建置步驟見 [`deploy-aws.md`](deploy-aws.md)。
 
 ## 結論
@@ -16,6 +18,8 @@
 | EBS | 約 NT$90 | 約 NT$90 |
 | Elastic IP／公有 IPv4 | 約 NT$115 | 0 |
 | **合計** | **約 NT$530** | **約 NT$190–220** |
+
+起草時 EBS 以 30 GiB 估算；實際硬碟是 15 GiB（約 NT$45），機器、硬碟兩項合計約 NT$145–175，加上 S3、ECR、大阪備份的數十元，切換後每月約 NT$170–220（明細見 `docs/cloud-architecture.md`「費用」）。
 
 價格以東京區估算，實際以 Cost Explorer 為準。
 
@@ -69,7 +73,7 @@ flowchart LR
     sudo install -m 755 backend/deploy/mysql-backup.sh /etc/cron.daily/dawnline-mysql-backup
     sudo /etc/cron.daily/dawnline-mysql-backup && journalctl -t dawnline-backup -n 1
     ```
-- [ ] `sudo certbot certificates` 記下 API 與留言板憑證的到期日。階段 1 之後 HTTP-01 驗證打不到這台主機，Let's Encrypt 不會再續期；**階段 1 到階段 3 要在憑證到期前做完**，否則階段 1 的退回方式會拿到過期憑證。
+- [ ] 記下憑證到期日。主機沒有直接安裝 certbot，要用容器跑：`sudo docker run --rm -v /etc/letsencrypt:/etc/letsencrypt certbot/certbot certificates`。階段 1 之後 HTTP-01 驗證打不到這台主機，Let's Encrypt 不會再續期；**階段 1 到階段 3 要在憑證到期前做完**，否則階段 1 的退回方式會拿到過期憑證。
 
 ## 階段 1：在現有主機加上 Cloudflare Tunnel（不中斷服務）
 
@@ -83,7 +87,7 @@ sudo nginx -t && sudo systemctl reload nginx
 curl -s -H 'Host: dawnline-api.message-board.bid' http://127.0.0.1:8080/health
 ```
 
-留言板的 Nginx 設定不在這個 repo。在它的 443 server block 裡加一行 `listen 127.0.0.1:8081;`，讓 Tunnel 也經過它的 Nginx（static、header、body size 設定照舊），不要讓 Tunnel 直接打 `127.0.0.1:8000`：
+**留言板（選用，12/6 實際執行時跳過）：** 留言板的 Nginx 設定不在這個 repo。在它的 443 server block 裡加一行 `listen 127.0.0.1:8081;`，讓 Tunnel 也經過它的 Nginx（static、header、body size 設定照舊），不要讓 Tunnel 直接打 `127.0.0.1:8000`：
 
 ```bash
 sudo nginx -t && sudo systemctl reload nginx
@@ -101,9 +105,13 @@ Public hostnames：
 | Hostname | Service | 說明 |
 |---|---|---|
 | `dawnline-api.message-board.bid` | `http://127.0.0.1:8080` | 經 Nginx（限流、access log） |
-| 留言板的網域 | `http://127.0.0.1:8081` | 經留言板自己的 Nginx 設定 |
+| 留言板的網域（選用） | `http://127.0.0.1:8081` | 經留言板自己的 Nginx 設定 |
 
-原本的 A 記錄要先刪掉，Cloudflare 才能建立指向 Tunnel 的 CNAME。
+原本的 A 記錄要先刪掉，Cloudflare 才能建立指向 Tunnel 的 CNAME。刪掉到路由建好之間 API 會斷線，兩步要接著做。
+
+新版 Cloudflare 介面（Networks → Tunnels → 點 Tunnel → Routes → Add route → Published application）：**Path 留白**（這欄是路徑 regex），**Service URL 要寫完整的 `http://127.0.0.1:8080`**（沒有另外選協定的欄位）。
+
+安裝指令裡的 token 等同 Tunnel 的密碼，不要貼進截圖或 repo；外流時到 Tunnel 的設定頁更換，再在主機上 `sudo cloudflared service uninstall`、用新 token 重跑 `service install`（中間 API 會斷線）。
 
 **1-3. Cloudflare 設定**
 
@@ -114,9 +122,16 @@ Public hostnames：
 - [ ] `curl https://dawnline-api.message-board.bid/health` 回 `"database":"ok"`
 - [ ] 網站登入、上傳 GPX、看私人路線（走 Vercel rewrite）
 - [ ] 手動觸發 `backend-monitor.yml`，全部通過
-- [ ] `tail /var/log/nginx/dawnline-api.access.log`：`client=` 是使用者 IP，`cf=` 是 Vercel 的 IP
+- [ ] `tail /var/log/nginx/dawnline-api.access.log`：每行開頭是 `127.0.0.1`（來自 cloudflared）並帶 `cf=`，代表流量經 Tunnel 進來。`client=`、`cf=` 都會是 Vercel 的 IP，因為 Vercel rewrite 沒有轉發使用者 IP（見已知限制），這不算失敗
 
-**退回：** Cloudflare DNS 把 CNAME 改回 A 記錄，指向 Elastic IP（DNS only）。DNS 生效後跑 `sudo certbot renew --force-renewal`，Tunnel 期間沒續到的憑證這時補續。
+**退回：** Cloudflare DNS 把 CNAME 改回 A 記錄，指向 Elastic IP（DNS only）。DNS 生效後補續 Tunnel 期間沒續到的憑證：
+
+```bash
+sudo docker run --rm -v /etc/letsencrypt:/etc/letsencrypt -v /var/www/certbot:/var/www/certbot \
+  certbot/certbot renew --webroot -w /var/www/certbot --force-renewal && sudo systemctl reload nginx
+```
+
+`--force-renewal` 每週有次數上限，只在退回時跑。
 
 ## 階段 2：讓主機能只靠 IPv6 對外（仍在現有主機上）
 
@@ -170,9 +185,18 @@ sudo sysctl --system
 **2-3. SSM agent 改用 dual-stack**
 
 ```bash
-cd /etc/amazon/ssm
-[ -f amazon-ssm-agent.json ] || sudo cp amazon-ssm-agent.json.template amazon-ssm-agent.json
-sudo nano amazon-ssm-agent.json   # "Agent": { "Region": "ap-northeast-1", "UseDualStackEndpoint": true, ... }
+sudo mkdir -p /etc/amazon/ssm
+sudo python3 - <<'PY'
+import json, os
+p = '/etc/amazon/ssm/amazon-ssm-agent.json'
+for src in (p, p + '.template', '/snap/amazon-ssm-agent/current/amazon-ssm-agent.json.template'):
+    if os.path.exists(src):
+        break
+d = json.load(open(src))
+d.setdefault('Agent', {}).update(Region='ap-northeast-1', UseDualStackEndpoint=True)
+json.dump(d, open(p, 'w'), indent=2)
+print(d['Agent'])
+PY
 sudo snap restart amazon-ssm-agent
 ```
 
@@ -203,7 +227,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now dawnline-ipv4-egress
 - [ ] EC2 主控台 → Connect → **Session Manager** 開得起 shell（換機後只剩這條路登入，它走 ssmmessages，和 Run Command 不同）
 - [ ] `sudo docker rmi amazon/aws-cli && sudo /etc/cron.daily/dawnline-mysql-backup`：重新從 Docker Hub 拉 aws-cli，東京、大阪的 `backups/` 都有新檔
 - [ ] 網站登入（API 容器向 Google 驗 token）、上傳 GPX、刪除路線
-- [ ] 留言板正常
+- [ ] 留言板正常（選用）
 - [ ] `sudo apt-get update`、`sudo snap refresh --list` 不報錯
 - [ ] `sudo docker pull alpine:3.20 && sudo docker rmi alpine:3.20`（從 Docker Hub 下載本機沒有的映像）
 
@@ -226,7 +250,7 @@ sudo systemctl disable --now cloudflared
 sudo /etc/cron.daily/dawnline-mysql-backup
 ```
 
-EC2 → 舊主機 → Actions → Image and templates → Create image（勾選重新開機）。
+EC2 → 舊主機 → Actions → Image and templates → Create image（勾選重新開機）。15 GiB 的硬碟第一次建快照約 15–20 分鐘；AMI 還是 `pending` 時啟動會失敗（`AMI … is pending, and cannot be run`），等 AMIs 頁面變成 **Available** 再做 3-2。
 
 **3-2. 用 AMI 開 Spot**
 
@@ -234,7 +258,7 @@ EC2 → 舊主機 → Actions → Image and templates → Create image（勾選�
 |---|---|
 | AMI | 剛建立的 |
 | 類型 | t3.micro（先到 Spot Instance Advisor 確認東京的中斷頻率） |
-| Subnet | 同一個（已有 IPv6） |
+| VPC／Subnet | 跟舊主機相同（舊主機 Networking 分頁查）。安全群組必須在同一個 VPC，否則頁面會出現「Security groups is invalid for the selected VPC」 |
 | Auto-assign public IP | **Disable** |
 | Auto-assign IPv6 IP | **Enable** |
 | Security Group | 新建 `dawnline-tunnel`：**沒有任何 inbound**；outbound `0.0.0.0/0`、`::/0` 全開 |
@@ -244,7 +268,7 @@ EC2 → 舊主機 → Actions → Image and templates → Create image（勾選�
 
 **3-3. 在新主機上啟動**
 
-用 Session Manager 登入（EC2 → Connect → Session Manager；沒有 SSH 了）：
+用 Session Manager 登入（EC2 → Connect → 選 **SSM Session Manager**；預設的 EC2 Instance Connect 需要 22 port，新主機沒有開）。登入後先單獨執行 `sudo su - ubuntu`，再貼下面的指令；和 `sudo su` 一起貼的話，後面幾行會被新開的 shell 吃掉：
 
 ```bash
 systemctl is-active nginx dawnline-ipv4-egress
@@ -263,13 +287,29 @@ EC2 → 舊主機 → **Stop**（先不要 terminate，保留退回的可能）�
 
 **3-5. 觀察 1–2 天後收尾**
 
-- [ ] 終止舊主機；**釋放 Elastic IP**（沒有釋放就照樣收費）
-- [ ] AMI 保留一個月後 Deregister，並刪除它的快照
-- [ ] repo：刪掉 `nginx.conf` 的 80／443 兩個 server block；主機刪掉 `/etc/cron.weekly/dawnline-certbot`
-- [ ] 更新 `deploy-aws.md` §1、§4 與 `docs/cloud-architecture.md`（架構圖、Security Group、每條連線）
-- [ ] AWS Budgets 改成 US$8
+- [x] 終止舊主機；**釋放 Elastic IP**（沒有釋放就照樣收費）
+- [ ] AMI `dawnline-spot-20261206` 保留到 2027-01-06 後 Deregister，並勾選刪除快照（AMIs → Actions → Deregister AMI → Delete associated snapshots）
+- [x] repo：刪掉 `nginx.conf` 的 80／443 兩個 server block（#110）
+- [ ] 主機：#110 合併後套用新版 `nginx.conf`，並刪掉 `/etc/cron.weekly/dawnline-certbot`：
 
-**退回（3-5 之前）：** 切換之後的寫入（新帳號、路線、session）只在新主機的 MySQL 裡，直接開回舊主機會遺失這些資料，S3 上也會留下沒有 DB 紀錄的 GPX。照這個順序把資料帶回去：
+  ```bash
+  cd ~/dawnline && git pull
+  # 其他 Nginx 設定（例如留言板）不能引用被刪掉的 zone，這行要沒有輸出
+  sudo nginx -T 2>/dev/null | grep -v '^# configuration file' | grep -n 'dawnline_peer\b'
+  sudo cp /etc/nginx/conf.d/dawnline-api.conf ~/dawnline-api.conf.bak
+  sudo cp backend/deploy/nginx.conf /etc/nginx/conf.d/dawnline-api.conf
+  if sudo nginx -t && sudo systemctl reload nginx; then
+    curl -s -H 'Host: dawnline-api.message-board.bid' http://127.0.0.1:8080/health && sudo rm /etc/cron.weekly/dawnline-certbot
+  else
+    sudo cp ~/dawnline-api.conf.bak /etc/nginx/conf.d/dawnline-api.conf && echo "已還原舊設定，nginx 沒有 reload"
+  fi
+  ```
+
+  `nginx -t` 失敗時一定要還原：設定檔留著壞的版本，現在跑的 Nginx 不受影響，但 Spot 被收回、重開機時 Nginx 會起不來。
+- [x] 更新 `deploy-aws.md` §1、§4、§12 與 `docs/cloud-architecture.md`（#110）
+- [x] AWS Budgets 改成 US$8
+
+**退回（3-5 之前，12/6 已不適用）：** 舊主機已終止、Elastic IP 已釋放，下面的步驟只留作紀錄；現在要退回 Elastic IP 架構，照 `deploy-aws.md` 第 4 節「12/6 之後退回 Elastic IP」。當時的步驟：切換之後的寫入（新帳號、路線、session）只在新主機的 MySQL 裡，直接開回舊主機會遺失這些資料，S3 上也會留下沒有 DB 紀錄的 GPX。照這個順序把資料帶回去：
 
 1. 新主機：`sudo systemctl disable --now cloudflared`（停止接流量），再跑 `sudo /etc/cron.daily/dawnline-mysql-backup`，把最新資料備份到 S3。
 2. 舊主機：Start。開機後先 `sudo chmod -x /etc/cron.daily/dawnline-mysql-backup`，避免它在還原前用舊資料覆蓋今天的備份。
@@ -289,6 +329,20 @@ EC2 → 舊主機 → **Stop**（先不要 terminate，保留退回的可能）�
 2. 對它的根磁碟建快照 → 從快照建 AMI。
 3. 用這個 AMI 開一台 **On-Demand**（設定同 3-2，購買選項改成隨需），`EC2_INSTANCE_ID` 改成新的 ID。
 4. 容量恢復後，再照 3-1 的方式換回 Spot。
+
+## 實際執行紀錄（2026-12-05～06）
+
+| 階段 | 結果 | 備註 |
+|---|---|---|
+| 0 | 通過 | Docker 29.1.3、SSM agent 3.3.4793.0；nameserver 換到 Cloudflare（`dakota`／`khloe.ns.cloudflare.com`） |
+| 1 | 通過 | access log 每行來自 `127.0.0.1` 並帶 `cf=`，流量確實經 Tunnel；Bot Fight Mode 原本就是關閉 |
+| 2 | 通過 | 開啟 ipv4-egress 後，部署（ECR dual-stack）、monitor、備份、Session Manager、登入、上傳與刪除 GPX、Docker Hub、apt 都通過；Docker 重啟 30 分鐘後 IPv6 預設路由 `expires` 仍在 1798 秒，RA 有持續更新，不需要 `accept_ra = 2` |
+| 3-1～3-4 | 通過 | 第一次啟動因 AMI 還在 pending 失敗；第二次離開啟動精靈後設定不會保留，要重填，且 VPC 被重設造成安全群組不符。新主機 Session Manager 只靠 IPv6 就連得上 |
+
+觀察到但不在這次範圍的事：
+
+- **後端拿不到使用者 IP。** Tunnel 之前的 access log 是 `client=43.207.130.233 xff="-"`，Tunnel 之後是 `client=13.230.22.143 … cf="13.230.22.143"`，兩者都是 Vercel 伺服器的 IP。Vercel rewrite 本來就沒有把使用者 IP 帶到後端，所以「依使用者 IP 限流」目前會把所有人算成同一個來源。限流還是 dry-run，正式開啟前要處理（`docs/cloud-architecture.md` 已知限制有寫）。
+- **留言板在新主機上連不到。** 新主機沒有公有 IPv4，留言板也沒有接上 Tunnel。它是課程練習作業，這次刻意不處理。
 
 ## 已知限制
 
