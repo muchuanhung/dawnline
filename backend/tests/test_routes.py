@@ -27,7 +27,7 @@ GPX = b"""<?xml version="1.0" encoding="UTF-8"?>
 @pytest.fixture
 def s3() -> Iterator:
     with mock_aws():
-        # 與正式環境同一個 client 設定（regional dual-stack endpoint、SigV4）
+        # 與正式環境同一個 client 設定
         client = build_s3_client("ap-northeast-1")
         client.create_bucket(
             Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": "ap-northeast-1"}

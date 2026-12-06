@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # Make outbound IPv4 to the internet fail fast on a host without a public IPv4.
-# See backend/docs/deploy-spot-ipv6.md.
 #
 # Without a public IPv4, packets to internet IPv4 addresses are silently dropped by the VPC,
 # so a client that tries IPv4 first waits for a full connect timeout. Python in the containers
 # does exactly that: the containers only have a ULA IPv6 address, which getaddrinfo ranks
 # below IPv4. Rejecting with ICMP makes connect() fail at once and the client moves on to the
-# AAAA record (dual-stack endpoints, Docker Hub, Google, Cloudflare all have one).
+# AAAA record. Destinations without one (e.g. github.com) fail instead of hanging.
 #
-# Allowed: replies to existing connections, loopback, link-local (IMDS, Amazon DNS and
-# Time Sync on 169.254.169.x), and private ranges (VPC, Docker networks).
+# 169.254.0.0/16 covers IMDS, Amazon DNS and Time Sync.
 #
 # Installed as /usr/local/sbin/dawnline-ipv4-egress, run by dawnline-ipv4-egress.service.
 #   dawnline-ipv4-egress apply   # add the rules (idempotent)
