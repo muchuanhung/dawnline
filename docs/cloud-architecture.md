@@ -171,6 +171,7 @@ sequenceDiagram
 - **Spot 會被收回**：AWS 提前 2 分鐘通知後關機（Docker 給 MySQL 60 秒正常關閉），有容量時自動開回；長時間搶不到容量時改開隨需執行個體（`deploy-spot-ipv6.md`「Spot 中斷時會發生什麼」）。
 - **Cloudflare 是新的依賴**：Cloudflare 出事時 API 連不到。
 - **沒有 SSH**：維護只能用 SSM Session Manager；SSM 出問題時要用 EC2 Serial Console，或把磁碟掛到別台救援。
+- **主機連不到 github.com**：github.com 不支援 IPv6，主機上的 repo 不能 `git pull`，也不能在主機上 build。部署走 ECR 不受影響；更新主機上的單一設定檔要從 raw.githubusercontent.com 用 `curl -6` 下載；手動備援 build 改在自己的電腦做（`deploy-aws.md` 第 3 節）。
 - **記憶體**：1 GB（實際可用 909 MB）＋1 GB swap 上同時跑 Nginx、另一個網站、API、MySQL。11/7 實測（`free -m`、`docker stats`）：記憶體已用 528 MB、可用 381 MB，swap 已用 576 MB；`velorder-api` 容器 152 MiB、`dawnline-mysql` 容器 41 MiB，其餘是 Nginx、另一個網站與系統。swap 長期用掉一半以上，是升級規格前最先會撞到的限制。
 - **異地備份的範圍**：只有 MySQL 備份與 `users/`。東京整區出事時，要在別的區域照 `deploy-aws.md` 重建主機、重新接上 Tunnel，再從大阪還原；這段期間 API 停止。
 - **刪除不會同步到大阪**：EC2 沒有大阪的刪除權限（防止誤刪或入侵時連異地一起刪掉），使用者在東京刪掉的檔案大阪會留著，要手動清。
