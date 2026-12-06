@@ -2,6 +2,8 @@
 
 > **現況（2026-10-27）**：已上線。API 在 `https://dawnline-api.message-board.bid`，跑在東京區（`ap-northeast-1`）一台 EC2 上，與留言板共用同一台機器與 Nginx。2026-10-17 起經 Vercel rewrite 對外服務（GPX 上傳 PR #56），2026-10-19 起資料庫從 RDS 改成同機的 MySQL 容器，RDS 已刪除。repo 內沒有 IaC，以下是實際設定的紀錄與重建步驟。
 >
+> **主機連不到 github.com**：主機只能走 IPv6 對外，github.com 不支援 IPv6，所以主機上的 `~/dawnline` 不能 `git pull`。`raw.githubusercontent.com` 走 IPv6 連得到，本文件要在主機上用 repo 檔案的步驟，都改成用 `curl -6` 下載單一檔案（12/6 實測可用）。
+>
 > **2026-12-06 起**：主機換成 Spot 執行個體 `dawnline-spot`，沒有公有 IPv4，對外改走 Cloudflare Tunnel，主機對外連線走 IPv6。切換步驟與實際紀錄在 [`deploy-spot-ipv6.md`](deploy-spot-ipv6.md)。本文件的架構、第 1、9、10、11、12 節已更新；第 4 節（Let's Encrypt）只在退回 Elastic IP 架構時用得到。
 
 ## 架構
@@ -105,21 +107,29 @@ sudo docker run -d --name dawnline-mysql --restart unless-stopped \
 
 平常由 GitHub Actions 部署（第 8 節）：main 的 Backend CI 通過後自動 build、推 ECR，再經 SSM 在 EC2 執行 [`backend/deploy/deploy.sh`](../deploy/deploy.sh)。容器參數與下面相同。
 
-Actions 或 ECR 不能用時的手動備援（在 EC2 上 build，1 GB 主機會吃 swap，較慢）：
+GitHub Actions 不能用時的手動備援：在自己的電腦 build、推到 ECR，再到主機上執行 `deploy.sh`。主機抓不到原始碼，不能在主機上 build。
+
+自己的電腦（要有 Docker，AWS CLI 用自己的帳號登入，權限要能推 ECR `dawnline-api`）：
 
 ```bash
-cd ~/dawnline && git pull
-cd backend && sudo docker build -t velorder-api:$(git rev-parse --short HEAD) -t velorder-api:latest .
+cd dawnline && git checkout main && git pull
+SHA=$(git rev-parse HEAD)
+REG=<帳號 ID>.dkr.ecr.ap-northeast-1.amazonaws.com
+aws ecr get-login-password --region ap-northeast-1 | docker login -u AWS --password-stdin $REG
+docker build --platform linux/amd64 -t $REG/dawnline-api:$SHA backend   # 主機是 t3（x86）
+docker push $REG/dawnline-api:$SHA
+echo $SHA
+```
 
-sudo docker rm -f velorder-api
-sudo docker run -d --name velorder-api --restart unless-stopped \
-  --network dawnline \
-  -p 127.0.0.1:8001:8000 \
-  --env-file /opt/velorder/api.env \
-  velorder-api:latest
+Actions 正常、只是想部署這個映像時，到 Actions → Backend deploy → Run workflow，`image_tag` 填上面的 SHA。Actions 也不能用時，Session Manager 登入主機（先 `sudo su - ubuntu`）：
 
+```bash
+curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/main/backend/deploy/deploy.sh -o /tmp/deploy.sh
+sudo IMAGE=<帳號 ID>.dkr.ecr.ap-northeast-1.amazonaws.com/dawnline-api:<SHA> bash /tmp/deploy.sh
 curl -s http://127.0.0.1:8001/health   # {"status":"ok","database":"ok"}
 ```
+
+`deploy.sh` 會經 ECR dual-stack 拉映像、換容器、打 `/health`，失敗就換回舊映像。
 
 - 只綁 `127.0.0.1:8001`，外部只能經 Nginx 進來。
 - 容器 CMD 先跑 `alembic upgrade head`，成功才啟動 uvicorn；失敗容器直接退出，`sudo docker logs velorder-api` 看原因。
@@ -137,7 +147,7 @@ curl -s http://127.0.0.1:8001/health   # {"status":"ok","database":"ok"}
 
 > 2026-12-06 起 TLS 由 Cloudflare 終止，Nginx 只聽 `127.0.0.1:8080`，這一節只在退回 Elastic IP 架構時用得到。主機沒有直接安裝 certbot，下面的指令都是用 `certbot/certbot` 容器執行。
 >
-> repo 的 `nginx.conf` 從 #110 起沒有 80／443 server block；主機照 `deploy-spot-ipv6.md` 3-5 套用後，`/etc/cron.weekly/dawnline-certbot` 也會刪除。退回時用 `git show c01c587:backend/deploy/nginx.conf` 取回含 80／443 的版本（#109 合併時的狀態，同時有 Tunnel 入口），步驟見本節最後的「12/6 之後退回 Elastic IP」。
+> repo 的 `nginx.conf` 從 #110 起沒有 80／443 server block；主機照 `deploy-spot-ipv6.md` 3-5 套用後，`/etc/cron.weekly/dawnline-certbot` 也會刪除。退回時取回 `c01c587`（#109 合併時）的 `nginx.conf`，它同時有 80／443 與 Tunnel 入口。主機連不到 github.com，要用 `curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/c01c587658b6519230ededd9e14f6473dd41aa60/backend/deploy/nginx.conf` 下載，步驟見本節最後的「12/6 之後退回 Elastic IP」。
 
 ### 第一次申請憑證
 
@@ -153,7 +163,7 @@ sudo docker run --rm \
   -d dawnline-api.message-board.bid \
   --email <聯絡信箱> --agree-tos --no-eff-email -n
 
-cd ~/dawnline && git show c01c587:backend/deploy/nginx.conf | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
+curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/c01c587658b6519230ededd9e14f6473dd41aa60/backend/deploy/nginx.conf | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
@@ -195,9 +205,8 @@ cd ~/dawnline && git ls-files | grep -iE 'privkey|\.pem$' ; echo "exit=$?"
 4. 只放 port 80 的 server 區塊，續期（或申請）憑證：
 
    ```bash
-   cd ~/dawnline
    sudo cp /etc/nginx/conf.d/dawnline-api.conf ~/dawnline-api.conf.tunnel
-   { git show HEAD:backend/deploy/nginx.conf; git show c01c587:backend/deploy/nginx.conf \
+   { curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/main/backend/deploy/nginx.conf; curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/c01c587658b6519230ededd9e14f6473dd41aa60/backend/deploy/nginx.conf \
        | awk '/^# Port 80/{f=1} f{print} f&&/^}/{exit}'; } | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
    sudo nginx -t && sudo systemctl reload nginx
    sudo mkdir -p /var/www/certbot
@@ -209,7 +218,7 @@ cd ~/dawnline && git ls-files | grep -iE 'privkey|\.pem$' ; echo "exit=$?"
 5. 放完整設定，並照「自動續期」重建 cron：
 
    ```bash
-   git show c01c587:backend/deploy/nginx.conf | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
+   curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/c01c587658b6519230ededd9e14f6473dd41aa60/backend/deploy/nginx.conf | sudo tee /etc/nginx/conf.d/dawnline-api.conf >/dev/null
    sudo nginx -t && sudo systemctl reload nginx
    curl -si https://dawnline-api.message-board.bid/health | head -1   # 從自己的電腦跑，要 HTTP/2 200
    ```
@@ -321,12 +330,12 @@ Bucket `dawnline-gpx-osaka`（`ap-northeast-3`）：Block Public Access 四項�
 每一步都會寫一行 `journalctl -t dawnline-backup`。安裝或更新（檔名不能有 `.sh`，run-parts 會跳過有點的檔名）：
 
 ```bash
-cd ~/dawnline && git pull
-sudo install -m 755 backend/deploy/mysql-backup.sh /etc/cron.daily/dawnline-mysql-backup
+curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/main/backend/deploy/mysql-backup.sh -o /tmp/mysql-backup.sh
+sudo install -m 755 /tmp/mysql-backup.sh /etc/cron.daily/dawnline-mysql-backup
 sudo /etc/cron.daily/dawnline-mysql-backup && journalctl -t dawnline-backup -n 1   # 立刻跑一次
 ```
 
-- 主機上的是手動安裝的副本，PR 合併不會自動更新：每次改了 `mysql-backup.sh`（例如改成 `--defaults-extra-file` 不再把密碼放命令列），都要在 EC2 `git pull` 後重跑上面的 `sudo install -m 755 backend/deploy/mysql-backup.sh /etc/cron.daily/dawnline-mysql-backup`，並手動跑一次確認沒有 `Using a password on the command line` 警告、`journalctl` 有新的 uploaded 紀錄。
+- 主機上的是手動安裝的副本，PR 合併不會自動更新：每次改了 `mysql-backup.sh`（例如改成 `--defaults-extra-file` 不再把密碼放命令列），都要在 EC2 重跑上面三行（下載、`install`、手動跑一次），並手動跑一次確認沒有 `Using a password on the command line` 警告、`journalctl` 有新的 uploaded 紀錄。
 - cron.daily 由 `/etc/crontab` 每天 06:25（主機時區，Ubuntu 預設 UTC）觸發。
 - 監控每 15 分鐘檢查最新備份是否在 26 小時內、大於 1 KB；每週一把最新備份還原到 GitHub Actions 裡的暫時 MySQL，確認 `alembic_version` 與各表筆數（第 9 節）。
 
@@ -486,10 +495,17 @@ Billing and Cost Management → Budgets：`dawnline-monthly`，Monthly cost budg
 repo 裡的設定是 `limit_req_dry_run on;`：**只記錄會被擋的請求，不真的擋**。
 
 ```bash
-cd ~/dawnline && git checkout main && git pull
-sudo cp backend/deploy/nginx.conf /etc/nginx/conf.d/dawnline-api.conf
-sudo nginx -t && sudo systemctl reload nginx
+curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/main/backend/deploy/nginx.conf -o /tmp/dawnline-api.conf
+sudo cp /etc/nginx/conf.d/dawnline-api.conf ~/dawnline-api.conf.bak
+sudo cp /tmp/dawnline-api.conf /etc/nginx/conf.d/dawnline-api.conf
+if sudo nginx -t && sudo systemctl reload nginx; then
+  curl -s -H 'Host: dawnline-api.message-board.bid' http://127.0.0.1:8080/health
+else
+  sudo cp ~/dawnline-api.conf.bak /etc/nginx/conf.d/dawnline-api.conf && echo "已還原舊設定，nginx 沒有 reload"
+fi
 ```
+
+`nginx -t` 失敗時一定要還原：設定檔留著壞的版本，現在跑的 Nginx 不受影響，但 Spot 被收回、重開機時 Nginx 會起不來。
 
 套用後到正式站正常操作一輪（登入、上傳、刪除、今日判讀），再檢查：
 

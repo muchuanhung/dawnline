@@ -66,7 +66,7 @@ flowchart LR
 - [ ] 這個 PR merge 後：
   - Backend deploy 自動跑完，確認經 dual-stack 主機名拉映像沒問題。
   - 上傳一次 GPX：presigned URL 的網域變成 `s3.dualstack.ap-northeast-1.amazonaws.com`，確認瀏覽器上傳成功。
-  - 主機上更新 repo 並重裝備份腳本（cron.daily 裡的是手動安裝的副本，merge 不會自動更新）：
+  - 主機上更新 repo 並重裝備份腳本（cron.daily 裡的是手動安裝的副本，merge 不會自動更新）。這時主機還有 IPv4，可以 `git pull`；階段 3 之後主機連不到 github.com，要改用 `deploy-aws.md` 第 6 節的 `curl -6` 版本：
 
     ```bash
     cd ~/dawnline && git pull
@@ -77,7 +77,7 @@ flowchart LR
 
 ## 階段 1：在現有主機加上 Cloudflare Tunnel（不中斷服務）
 
-**1-1. 更新 Nginx**
+**1-1. 更新 Nginx**（這時主機還有 IPv4，可以 `git pull`）
 
 ```bash
 cd ~/dawnline && git pull
@@ -290,16 +290,14 @@ EC2 → 舊主機 → **Stop**（先不要 terminate，保留退回的可能）�
 - [x] 終止舊主機；**釋放 Elastic IP**（沒有釋放就照樣收費）
 - [ ] AMI `dawnline-spot-20261206` 保留到 2027-01-06 後 Deregister，並勾選刪除快照（AMIs → Actions → Deregister AMI → Delete associated snapshots）
 - [x] repo：刪掉 `nginx.conf` 的 80／443 兩個 server block（#110）
-- [ ] 主機：#110 合併後套用新版 `nginx.conf`，並刪掉 `/etc/cron.weekly/dawnline-certbot`：
+- [x] 主機：套用 #110 的 `nginx.conf`，並刪掉 `/etc/cron.weekly/dawnline-certbot`（12/6 完成）。主機連不到 github.com，`git pull` 會失敗，實際是從 raw.githubusercontent.com 下載：
 
   ```bash
-  cd ~/dawnline && git pull
-  # 其他 Nginx 設定（例如留言板）不能引用被刪掉的 zone，這行要沒有輸出
-  sudo nginx -T 2>/dev/null | grep -v '^# configuration file' | grep -n 'dawnline_peer\b'
+  curl -6 -fsSL https://raw.githubusercontent.com/muchuanhung/dawnline/main/backend/deploy/nginx.conf -o /tmp/dawnline-api.conf
   sudo cp /etc/nginx/conf.d/dawnline-api.conf ~/dawnline-api.conf.bak
-  sudo cp backend/deploy/nginx.conf /etc/nginx/conf.d/dawnline-api.conf
+  sudo cp /tmp/dawnline-api.conf /etc/nginx/conf.d/dawnline-api.conf
   if sudo nginx -t && sudo systemctl reload nginx; then
-    curl -s -H 'Host: dawnline-api.message-board.bid' http://127.0.0.1:8080/health && sudo rm /etc/cron.weekly/dawnline-certbot
+    curl -s -H 'Host: dawnline-api.message-board.bid' http://127.0.0.1:8080/health && sudo rm -f /etc/cron.weekly/dawnline-certbot
   else
     sudo cp ~/dawnline-api.conf.bak /etc/nginx/conf.d/dawnline-api.conf && echo "已還原舊設定，nginx 沒有 reload"
   fi
@@ -338,6 +336,8 @@ EC2 → 舊主機 → **Stop**（先不要 terminate，保留退回的可能）�
 | 1 | 通過 | access log 每行來自 `127.0.0.1` 並帶 `cf=`，流量確實經 Tunnel；Bot Fight Mode 原本就是關閉 |
 | 2 | 通過 | 開啟 ipv4-egress 後，部署（ECR dual-stack）、monitor、備份、Session Manager、登入、上傳與刪除 GPX、Docker Hub、apt 都通過；Docker 重啟 30 分鐘後 IPv6 預設路由 `expires` 仍在 1798 秒，RA 有持續更新，不需要 `accept_ra = 2` |
 | 3-1～3-4 | 通過 | 第一次啟動因 AMI 還在 pending 失敗；第二次離開啟動精靈後設定不會保留，要重填，且 VPC 被重設造成安全群組不符。新主機 Session Manager 只靠 IPv6 就連得上 |
+
+| 3-5 | 部分完成 | 舊主機已終止、Elastic IP 已釋放、Budgets 改成 US$8、主機套用 #110 的 `nginx.conf`。套用時 `git pull` 失敗（`Failed to connect to github.com port 443`）：github.com 不支援 IPv6，改從 raw.githubusercontent.com 下載才成功 |
 
 觀察到但不在這次範圍的事：
 
