@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { test, expect } from "@playwright/test";
-import { NO_ACCOUNT_REASON, hasTestAccount } from "../setup/auth-state";
+import { AUTH_STATE_PATH, NO_ACCOUNT_REASON, hasTestAccount } from "../setup/auth-state";
 
 // 判讀在伺服器端取得路線與 CWB 天氣，無法以 page.route 攔截；
 // 只驗證結構與導覽，不驗證判定結果本身（結果由 tests/unit/briefing.spec.ts 涵蓋）
@@ -82,5 +83,24 @@ test.describe("未登入", () => {
 
     await expect(page.getByRole("heading", { level: 2, name: VERDICT_WORD })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/^資料時間/)).toBeVisible();
+  });
+});
+
+test.describe("session cookie 還在、瀏覽器端已登出", () => {
+  test.skip(!hasTestAccount(), NO_ACCOUNT_REASON);
+
+  test("帳號選單的「登入」進得了登入頁，不被導回 /dashboard", async ({ browser, baseURL }) => {
+    // 只帶伺服器認得的 session cookie，不帶 Firebase 存在 IndexedDB 的登入狀態
+    const { cookies } = JSON.parse(readFileSync(AUTH_STATE_PATH, "utf8"));
+    const context = await browser.newContext({ baseURL, storageState: { cookies, origins: [] } });
+    const page = await context.newPage();
+
+    await page.goto("/dashboard");
+    const login = page.getByRole("link", { name: "登入", exact: true });
+    await expect(login).toBeVisible({ timeout: 15_000 });
+    await login.click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.locator("#email")).toBeVisible();
+    await context.close();
   });
 });
