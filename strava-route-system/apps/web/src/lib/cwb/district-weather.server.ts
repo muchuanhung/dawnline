@@ -196,23 +196,64 @@ const timeLabel = (iso: string) =>
 const rainfallUrl = (auth: string) => `${CWB_BASE}/O-A0002-001?${auth}&format=JSON`;
 
 /**
+ * 一次判讀輸入更新內共用的 CWB 回應：同一份全縣預報、全台雨量站、日出日落只抓、只解析一次。
+ * 不帶 session 時每次呼叫各自抓（單次請求的行為不變）。
+ */
+export type CwbSession = Map<string, Promise<unknown>>;
+
+export const createCwbSession = (): CwbSession => new Map();
+
+function once<T>(session: CwbSession | undefined, key: string, load: () => Promise<T>): Promise<T> {
+  if (!session) return load();
+  let pending = session.get(key) as Promise<T> | undefined;
+  if (!pending) {
+    pending = load();
+    session.set(key, pending);
+  }
+  return pending;
+}
+
+/** 網路層失敗轉成 CwbError，與 HTTP 錯誤走同一條回報路徑 */
+async function cwbFetch(url: string, init: RequestInit & { next?: { revalidate: number } }): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    throw new CwbError(`CWB 請求失敗：${e instanceof Error ? e.message : String(e)}`, 500);
+  }
+}
+
+type RainfallRaw = { ok: true; data: unknown } | { ok: false; reason: string };
+
+/** 全台雨量站原始資料；失敗回 ok: false（不拋），由呼叫端決定是否當成缺資料 */
+function loadRainfallRaw(auth: string, session?: CwbSession): Promise<RainfallRaw> {
+  const url = rainfallUrl(auth);
+  return once(session, url, async (): Promise<RainfallRaw> => {
+    try {
+      const res = await fetch(url, { next: { revalidate: 600 } });
+      if (!res.ok) return { ok: false, reason: `HTTP ${res.status}: ${(await res.text()).slice(0, 200)}` };
+      return { ok: true, data: await res.json() };
+    } catch (e) {
+      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    }
+  });
+}
+
+/**
  * 縣市內有效時雨量的測站，供呼叫端依各自的座標（如每條路線）篩附近測站。
  * 取不到時回傳 null，呼叫端不可當成「沒有下雨」。
  */
-export async function getCountyRainfallStations(county: string): Promise<StationRain[] | null> {
+export async function getCountyRainfallStations(county: string, session?: CwbSession): Promise<StationRain[] | null> {
   const key = process.env.CWB_API_KEY;
   if (!key) return null;
   const cwbCounty = normalizeCountyForCWB(county);
+  const raw = await loadRainfallRaw(`Authorization=${encodeURIComponent(key)}`, session);
+  if (!raw.ok) {
+    // 失敗時呼叫端只會看到「附近無測站」，留紀錄才查得到原因
+    console.warn(`[CWB] 雨量站 ${cwbCounty} 失敗: ${raw.reason}`);
+    return null;
+  }
   try {
-    const res = await fetch(rainfallUrl(`Authorization=${encodeURIComponent(key)}`), {
-      next: { revalidate: 600 },
-    });
-    if (!res.ok) {
-      // 失敗時呼叫端只會看到「附近無測站」，留紀錄才查得到原因
-      console.warn(`[CWB] 雨量站 ${cwbCounty} HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      return null;
-    }
-    return parseRainfallStations(await res.json(), cwbCounty, Date.now());
+    return parseRainfallStations(raw.data, cwbCounty, Date.now());
   } catch (e) {
     console.warn(`[CWB] 雨量站 ${cwbCounty} 失敗: ${e instanceof Error ? e.message : String(e)}`);
     return null;
@@ -230,7 +271,7 @@ const todayInTaipei = () => new Date().toLocaleDateString("sv-SE", { timeZone: T
 export async function getDistrictWeather(
   county: string,
   district?: string,
-  { near = [] }: { near?: LatLon[] } = {}
+  { near = [], session }: { near?: LatLon[]; session?: CwbSession } = {}
 ): Promise<CWBWeatherResponse> {
   const key = process.env.CWB_API_KEY;
   if (!key) throw new CwbError("CWB_API_KEY 未設定", 500);
@@ -244,45 +285,41 @@ export async function getDistrictWeather(
   const auth = `Authorization=${encodeURIComponent(key)}`;
   const format = "format=JSON";
   const forecastUrl = `${CWB_BASE}/F-D0047-${datasetId}?${auth}&${format}`;
+  const sunsetUrl = `${CWB_BASE}/A-B0062-001?${auth}&${format}`;
 
-  let forecastRes: Response;
-  let sunsetRes: Response;
-  let rainRes: Response;
-  try {
-    [forecastRes, sunsetRes, rainRes] = await Promise.all([
-      fetch(forecastUrl, { next: { revalidate: 3600 } }),
-      fetch(`${CWB_BASE}/A-B0062-001?${auth}&${format}`, { next: { revalidate: 86400 } }),
-      fetch(rainfallUrl(auth), { next: { revalidate: 600 } }),
-    ]);
-  } catch (e) {
-    throw new CwbError(`CWB 請求失敗：${e instanceof Error ? e.message : String(e)}`, 500);
-  }
+  const loadForecast = async () => {
+    const res = await cwbFetch(forecastUrl, { next: { revalidate: 3600 } });
+    if (!res.ok) throw new CwbError(`CWB 預報 API 錯誤：${res.status}`, 502, await res.text());
+    const data = await res.json();
+    // 快取給的是舊預報就不走快取重抓，避免把過期預報當成現在
+    if (!isForecastStale(data)) return data;
+    const freshRes = await cwbFetch(forecastUrl, { cache: "no-store" });
+    return freshRes.ok ? freshRes.json() : data;
+  };
+  const loadSunset = async () => {
+    const res = await cwbFetch(sunsetUrl, { next: { revalidate: 86400 } });
+    if (!res.ok) throw new CwbError(`CWB 日出日落 API 錯誤：${res.status}`, 502, await res.text());
+    return res.json();
+  };
 
-  if (!forecastRes.ok) {
-    throw new CwbError(`CWB 預報 API 錯誤：${forecastRes.status}`, 502, await forecastRes.text());
-  }
-  if (!sunsetRes.ok) {
-    throw new CwbError(`CWB 日出日落 API 錯誤：${sunsetRes.status}`, 502, await sunsetRes.text());
-  }
+  // 共用 session 時，同縣各區拿到的是同一個解析後物件，以下只讀不改
+  const [forecastData, sunsetData, rainRaw] = await Promise.all([
+    once(session, forecastUrl, loadForecast),
+    once(session, sunsetUrl, loadSunset),
+    loadRainfallRaw(auth, session),
+  ]);
 
-  let forecastData = await forecastRes.json();
-  // 快取給的是舊預報就不走快取重抓，避免把過期預報當成現在
-  if (isForecastStale(forecastData)) {
-    const freshRes = await fetch(forecastUrl, { cache: "no-store" });
-    if (freshRes.ok) forecastData = await freshRes.json();
-  }
   const stale = isForecastStale(forecastData);
   let rainfall: RainfallSummary = { mmPerHr: null, scope: "none", stationCount: 0 };
-  if (rainRes.ok) {
+  if (rainRaw.ok) {
     try {
-      rainfall = summarizeRainfall(parseRainfallStations(await rainRes.json(), cwbCounty, Date.now()), near);
+      rainfall = summarizeRainfall(parseRainfallStations(rainRaw.data, cwbCounty, Date.now()), near);
     } catch {
       // 雨量 API 失敗不影響主流程
     }
   }
   // 有指定位置卻沒有附近測站時，縣市最大值不可當成在地雨量拿來判斷
   const localRainMmPerHr = near.length > 0 && rainfall.scope !== "nearby" ? null : rainfall.mmPerHr;
-  const sunsetData = await sunsetRes.json();
 
   const success = forecastData?.success === "true" || forecastData?.success === true;
   if (!success) throw new CwbError("CWB 預報資料異常", 502, forecastData?.result);

@@ -35,6 +35,9 @@ const nextConfig = {
     // 未設定 BACKEND_API_URL 時不轉，私人路線 API 會 404。
     const backend = process.env.BACKEND_API_URL?.replace(/\/+$/, '');
     return [
+      // /zh-tw 語系前綴：去掉前綴對到同一頁（原本由 proxy 處理，proxy 會在每個請求都執行）
+      { source: '/zh-tw', destination: '/' },
+      { source: '/zh-tw/:path*', destination: '/:path*' },
       ...(backend ? [{ source: '/api/v1/:path*', destination: `${backend}/api/v1/:path*` }] : []),
     ];
   },
