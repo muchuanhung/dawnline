@@ -2,6 +2,10 @@ import { Suspense } from "react";
 import { LoginView } from "@/components/auth/login-view";
 import { FeaturedRoutes } from "@/components/home/featured-routes";
 
+/** 與 / 相同：每 5 分鐘重算一次精選路線判定，其餘請求由 CDN 回（force-static 的原因見 app/page.tsx） */
+export const revalidate = 300;
+export const dynamic = "force-static";
+
 /**
  * 登入頁：內容與 / 相同（canonical 指向 /），/login 保留給既有的 redirect 與書籤。
  * 和 / 不同，這裡不在伺服器端看 session cookie 導向 /dashboard：

@@ -12,7 +12,7 @@ import type { RoadEvent } from "@/lib/routes/road-events";
 import type { Activity } from "@/lib/routes/trip";
 import type { StationRain } from "@/lib/cwb/rainfall-stations";
 import { normalizeCountyForCWB } from "@/lib/cwb/county-map";
-import { getCountyRainfallStations, getDistrictWeather } from "@/lib/cwb/district-weather.server";
+import { createCwbSession, getCountyRainfallStations, getDistrictWeather } from "@/lib/cwb/district-weather.server";
 import { getRainNowcastGrid } from "@/lib/cwb/radar.server";
 import { tdxCityCode } from "@/lib/tdx/client";
 import { getRoadEventsByCounty, type RoadEventsResult } from "@/lib/tdx/road-events.server";
@@ -122,6 +122,8 @@ async function loadBriefingInputs(routes: Route[], { force = false } = {}) {
   }
   const { fresh, missing } = freshInputs(stored, ids, Date.now());
   const toWrite: { id: string; data: unknown; fetchedAt: number }[] = [];
+  // 同縣各區共用一份全縣預報，雨量站全台一份：每份只抓、只解析一次（排程更新時行政區數十個）
+  const cwb = createCwbSession();
   const save = (id: string, data: unknown) => toWrite.push({ id, data, fetchedAt: Date.now() });
 
   // TDX：只抓缺的縣市（依序、限流就停）；整個服務失敗回 null，判讀視為事件取不到
@@ -154,7 +156,7 @@ async function loadBriefingInputs(routes: Route[], { force = false } = {}) {
       const id = inputId("rain", c);
       const stored = fresh.get(id);
       if (Array.isArray(stored)) return [c, stored as StationRain[]] as const;
-      const stations = await getCountyRainfallStations(c);
+      const stations = await getCountyRainfallStations(c, cwb);
       if (stations) save(id, stations);
       return [c, stations] as const;
     })
@@ -166,7 +168,7 @@ async function loadBriefingInputs(routes: Route[], { force = false } = {}) {
       const stored = fresh.get(id);
       if (stored && typeof stored === "object") return [key, stored as DistrictWeather] as const;
       const [county, district] = key.split("|") as [string, string];
-      const weather = toDistrictWeather(await getDistrictWeather(county, district));
+      const weather = toDistrictWeather(await getDistrictWeather(county, district, { session: cwb }));
       save(id, weather);
       return [key, weather] as const;
     })
